@@ -153,9 +153,10 @@ fn vaultwarden_css() -> EtagCached<Css<String>> {
     EtagCached::new(Css(cached.css.clone()), &cached.etag)
 }
 
-/// Whether the client is willing to receive a gzip-encoded response body.
+/// Which compressed response encodings the client is willing to receive.
 pub struct AcceptEncoding {
     gzip: bool,
+    brotli: bool,
 }
 
 #[rocket::async_trait]
@@ -164,11 +165,18 @@ impl<'r> FromRequest<'r> for AcceptEncoding {
 
     async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
         let accepts = req.headers().get_one("accept-encoding").unwrap_or_default().to_ascii_lowercase();
+        let mut gzip = false;
+        let mut brotli = false;
+        for e in accepts.split(',') {
+            match e.split(';').next().unwrap_or_default().trim() {
+                "gzip" | "*" => gzip = true,
+                "br" => brotli = true,
+                _ => (),
+            }
+        }
         Outcome::Success(AcceptEncoding {
-            gzip: accepts.split(',').any(|e| {
-                let enc = e.split(';').next().unwrap_or_default().trim();
-                enc == "gzip" || enc == "*"
-            }),
+            gzip,
+            brotli,
         })
     }
 }
@@ -177,18 +185,33 @@ impl<'r> FromRequest<'r> for AcceptEncoding {
 const COMPRESSIBLE_EXTENSIONS: &[&str] =
     &["js", "css", "html", "json", "svg", "wasm", "ttf", "otf", "xml", "txt", "map", "webmanifest", "ico"];
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Encoding {
+    Gzip,
+    Brotli,
+}
+
+impl Encoding {
+    fn header_value(self) -> &'static str {
+        match self {
+            Encoding::Gzip => "gzip",
+            Encoding::Brotli => "br",
+        }
+    }
+}
+
 struct CompressedEntry {
     mtime: SystemTime,
     data: Arc<Vec<u8>>,
 }
 
-// In-memory cache of gzip-compressed static files, validated against the file's mtime
+// In-memory cache of compressed static files, validated against the file's mtime
 // so a web-vault upgrade in place is picked up without a restart.
-static GZIP_CACHE: RwLock<Option<HashMap<PathBuf, Arc<CompressedEntry>>>> = RwLock::new(None);
+static COMPRESSED_CACHE: RwLock<Option<HashMap<(PathBuf, Encoding), Arc<CompressedEntry>>>> = RwLock::new(None);
 
-fn cached_compressed(path: &Path, mtime: SystemTime) -> Option<Arc<Vec<u8>>> {
-    let guard = GZIP_CACHE.read().unwrap();
-    let entry = guard.as_ref()?.get(path)?;
+fn cached_compressed(path: &Path, encoding: Encoding, mtime: SystemTime) -> Option<Arc<Vec<u8>>> {
+    let guard = COMPRESSED_CACHE.read().unwrap();
+    let entry = guard.as_ref()?.get(&(path.to_path_buf(), encoding))?;
     if entry.mtime == mtime {
         Some(Arc::clone(&entry.data))
     } else {
@@ -196,10 +219,10 @@ fn cached_compressed(path: &Path, mtime: SystemTime) -> Option<Arc<Vec<u8>>> {
     }
 }
 
-fn store_compressed(path: PathBuf, mtime: SystemTime, data: Arc<Vec<u8>>) {
-    let mut guard = GZIP_CACHE.write().unwrap();
+fn store_compressed(path: PathBuf, encoding: Encoding, mtime: SystemTime, data: Arc<Vec<u8>>) {
+    let mut guard = COMPRESSED_CACHE.write().unwrap();
     guard.get_or_insert_with(HashMap::new).insert(
-        path,
+        (path, encoding),
         Arc::new(CompressedEntry {
             mtime,
             data,
@@ -207,23 +230,45 @@ fn store_compressed(path: PathBuf, mtime: SystemTime, data: Arc<Vec<u8>>) {
     );
 }
 
-/// A static file that is served gzip-encoded when the client accepts it and the
+fn compress_bytes(contents: &[u8], encoding: Encoding) -> std::io::Result<Vec<u8>> {
+    match encoding {
+        Encoding::Gzip => {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::with_capacity(contents.len() / 3), flate2::Compression::best());
+            encoder.write_all(contents).and_then(|()| encoder.finish())
+        }
+        Encoding::Brotli => {
+            let mut out = Vec::with_capacity(contents.len() / 3);
+            let params = brotli::enc::BrotliEncoderParams {
+                quality: 11,
+                lgwin: 24,
+                ..Default::default()
+            };
+            brotli::BrotliCompress(&mut std::io::Cursor::new(contents), &mut out, &params)?;
+            Ok(out)
+        }
+    }
+}
+
+/// A static file that is served compressed when the client accepts it and the
 /// format benefits from compression, and as a plain file otherwise.
 enum WebFile {
     Plain(NamedFile),
-    Gzip(Option<ContentType>, Arc<Vec<u8>>),
+    Compressed(Option<ContentType>, Encoding, Arc<Vec<u8>>),
 }
 
 impl<'r> Responder<'r, 'static> for WebFile {
     fn respond_to(self, request: &'r Request<'_>) -> response::Result<'static> {
         let mut res = match self {
             WebFile::Plain(file) => file.respond_to(request)?,
-            WebFile::Gzip(content_type, data) => {
+            WebFile::Compressed(content_type, encoding, data) => {
                 let mut builder = Response::build();
                 if let Some(ct) = content_type {
                     builder.header(ct);
                 }
-                builder.raw_header("Content-Encoding", "gzip").sized_body(data.len(), std::io::Cursor::new(data.to_vec()));
+                builder
+                    .raw_header("Content-Encoding", encoding.header_value())
+                    .sized_body(data.len(), std::io::Cursor::new(data.to_vec()));
                 builder.finalize()
             }
         };
@@ -232,9 +277,16 @@ impl<'r> Responder<'r, 'static> for WebFile {
     }
 }
 
-async fn open_web_file(path: PathBuf, encoding: &AcceptEncoding) -> Option<WebFile> {
+async fn open_web_file(path: PathBuf, accept: &AcceptEncoding) -> Option<WebFile> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-    if encoding.gzip && COMPRESSIBLE_EXTENSIONS.contains(&ext.as_str()) {
+    let encoding = match (accept.brotli, accept.gzip) {
+        (true, _) => Some(Encoding::Brotli),
+        (false, true) => Some(Encoding::Gzip),
+        _ => None,
+    };
+    if let Some(encoding) = encoding
+        && COMPRESSIBLE_EXTENSIONS.contains(&ext.as_str())
+    {
         // Canonicalize so path traversal cannot escape the web-vault folder via the cache either.
         if let Ok(canonical) = tokio::fs::canonicalize(&path).await
             && let Ok(meta) = tokio::fs::metadata(&canonical).await
@@ -242,20 +294,15 @@ async fn open_web_file(path: PathBuf, encoding: &AcceptEncoding) -> Option<WebFi
             && let Ok(mtime) = meta.modified()
         {
             let content_type = ContentType::from_extension(&ext);
-            if let Some(data) = cached_compressed(&canonical, mtime) {
-                return Some(WebFile::Gzip(content_type, data));
+            if let Some(data) = cached_compressed(&canonical, encoding, mtime) {
+                return Some(WebFile::Compressed(content_type, encoding, data));
             }
             if let Ok(contents) = tokio::fs::read(&canonical).await {
-                let compressed = tokio::task::spawn_blocking(move || {
-                    let mut encoder =
-                        flate2::write::GzEncoder::new(Vec::with_capacity(contents.len() / 3), flate2::Compression::best());
-                    encoder.write_all(&contents).and_then(|()| encoder.finish())
-                })
-                .await;
+                let compressed = tokio::task::spawn_blocking(move || compress_bytes(&contents, encoding)).await;
                 if let Ok(Ok(data)) = compressed {
                     let data = Arc::new(data);
-                    store_compressed(canonical, mtime, Arc::clone(&data));
-                    return Some(WebFile::Gzip(content_type, data));
+                    store_compressed(canonical, encoding, mtime, Arc::clone(&data));
+                    return Some(WebFile::Compressed(content_type, encoding, data));
                 }
             }
         }

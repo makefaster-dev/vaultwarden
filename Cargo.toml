@@ -256,8 +256,9 @@ rpassword = "7.5.4"
 # Loading a dynamic CSS Stylesheet
 grass_compiler = { version = "0.13.4", default-features = false }
 
-# Gzip compression for the static web-vault assets
+# Gzip and Brotli compression for the static web-vault assets
 flate2 = "1.1.9"
+brotli = "8.0.4"
 
 # File are accessed through Apache OpenDAL
 opendal = { version = "0.58.1", default-features = false, features = ["services-fs"] }

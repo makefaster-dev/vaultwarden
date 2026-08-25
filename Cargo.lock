@@ -5853,6 +5853,7 @@ dependencies = [
  "aws-credential-types",
  "aws-smithy-runtime-api",
  "bigdecimal",
+ "brotli",
  "bytes",
  "cached",
  "chrono",
