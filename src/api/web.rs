@@ -1,13 +1,17 @@
 use std::{
+    collections::HashMap,
+    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
+    time::SystemTime,
 };
 
 use rocket::{
-    Catcher, Route,
+    Catcher, Request, Route,
     fs::NamedFile,
     http::ContentType,
-    response::{Redirect, content::RawCss as Css, content::RawHtml as Html},
+    request::{FromRequest, Outcome},
+    response::{self, Redirect, Responder, Response, content::RawCss as Css, content::RawHtml as Html},
     serde::json::Json,
 };
 use serde_json::Value;
@@ -149,9 +153,119 @@ fn vaultwarden_css() -> EtagCached<Css<String>> {
     EtagCached::new(Css(cached.css.clone()), &cached.etag)
 }
 
+/// Whether the client is willing to receive a gzip-encoded response body.
+pub struct AcceptEncoding {
+    gzip: bool,
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for AcceptEncoding {
+    type Error = ();
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        let accepts = req.headers().get_one("accept-encoding").unwrap_or_default().to_ascii_lowercase();
+        Outcome::Success(AcceptEncoding {
+            gzip: accepts.split(',').any(|e| {
+                let enc = e.split(';').next().unwrap_or_default().trim();
+                enc == "gzip" || enc == "*"
+            }),
+        })
+    }
+}
+
+// File extensions that compress well. Already-compressed formats (woff2, png, jpg, ...) are excluded.
+const COMPRESSIBLE_EXTENSIONS: &[&str] =
+    &["js", "css", "html", "json", "svg", "wasm", "ttf", "otf", "xml", "txt", "map", "webmanifest", "ico"];
+
+struct CompressedEntry {
+    mtime: SystemTime,
+    data: Arc<Vec<u8>>,
+}
+
+// In-memory cache of gzip-compressed static files, validated against the file's mtime
+// so a web-vault upgrade in place is picked up without a restart.
+static GZIP_CACHE: RwLock<Option<HashMap<PathBuf, Arc<CompressedEntry>>>> = RwLock::new(None);
+
+fn cached_compressed(path: &Path, mtime: SystemTime) -> Option<Arc<Vec<u8>>> {
+    let guard = GZIP_CACHE.read().unwrap();
+    let entry = guard.as_ref()?.get(path)?;
+    if entry.mtime == mtime {
+        Some(Arc::clone(&entry.data))
+    } else {
+        None
+    }
+}
+
+fn store_compressed(path: PathBuf, mtime: SystemTime, data: Arc<Vec<u8>>) {
+    let mut guard = GZIP_CACHE.write().unwrap();
+    guard.get_or_insert_with(HashMap::new).insert(
+        path,
+        Arc::new(CompressedEntry {
+            mtime,
+            data,
+        }),
+    );
+}
+
+/// A static file that is served gzip-encoded when the client accepts it and the
+/// format benefits from compression, and as a plain file otherwise.
+enum WebFile {
+    Plain(NamedFile),
+    Gzip(Option<ContentType>, Arc<Vec<u8>>),
+}
+
+impl<'r> Responder<'r, 'static> for WebFile {
+    fn respond_to(self, request: &'r Request<'_>) -> response::Result<'static> {
+        let mut res = match self {
+            WebFile::Plain(file) => file.respond_to(request)?,
+            WebFile::Gzip(content_type, data) => {
+                let mut builder = Response::build();
+                if let Some(ct) = content_type {
+                    builder.header(ct);
+                }
+                builder.raw_header("Content-Encoding", "gzip").sized_body(data.len(), std::io::Cursor::new(data.to_vec()));
+                builder.finalize()
+            }
+        };
+        res.set_raw_header("Vary", "Accept-Encoding");
+        Ok(res)
+    }
+}
+
+async fn open_web_file(path: PathBuf, encoding: &AcceptEncoding) -> Option<WebFile> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if encoding.gzip && COMPRESSIBLE_EXTENSIONS.contains(&ext.as_str()) {
+        // Canonicalize so path traversal cannot escape the web-vault folder via the cache either.
+        if let Ok(canonical) = tokio::fs::canonicalize(&path).await
+            && let Ok(meta) = tokio::fs::metadata(&canonical).await
+            && meta.is_file()
+            && let Ok(mtime) = meta.modified()
+        {
+            let content_type = ContentType::from_extension(&ext);
+            if let Some(data) = cached_compressed(&canonical, mtime) {
+                return Some(WebFile::Gzip(content_type, data));
+            }
+            if let Ok(contents) = tokio::fs::read(&canonical).await {
+                let compressed = tokio::task::spawn_blocking(move || {
+                    let mut encoder =
+                        flate2::write::GzEncoder::new(Vec::with_capacity(contents.len() / 3), flate2::Compression::best());
+                    encoder.write_all(&contents).and_then(|()| encoder.finish())
+                })
+                .await;
+                if let Ok(Ok(data)) = compressed {
+                    let data = Arc::new(data);
+                    store_compressed(canonical, mtime, Arc::clone(&data));
+                    return Some(WebFile::Gzip(content_type, data));
+                }
+            }
+        }
+    }
+    NamedFile::open(&path).await.ok().map(WebFile::Plain)
+}
+
 #[get("/")]
-async fn web_index() -> Cached<Option<NamedFile>> {
-    Cached::short(NamedFile::open(Path::new(&CONFIG.web_vault_folder()).join("index.html")).await.ok(), false)
+async fn web_index(encoding: AcceptEncoding) -> Cached<Option<WebFile>> {
+    Cached::short(open_web_file(Path::new(&CONFIG.web_vault_folder()).join("index.html"), &encoding).await, false)
 }
 
 // Make sure that `/index.html` redirect to actual domain path.
@@ -223,8 +337,8 @@ fn apple_app_site_association() -> Cached<(ContentType, Json<Value>)> {
 }
 
 #[get("/<p..>", rank = 10)] // Only match this if the other routes don't match
-async fn web_files(p: PathBuf) -> Cached<Option<NamedFile>> {
-    Cached::long(NamedFile::open(Path::new(&CONFIG.web_vault_folder()).join(p)).await.ok(), true)
+async fn web_files(p: PathBuf, encoding: AcceptEncoding) -> Cached<Option<WebFile>> {
+    Cached::long(open_web_file(Path::new(&CONFIG.web_vault_folder()).join(p), &encoding).await, true)
 }
 
 #[get("/attachments/<cipher_id>/<file_id>?<token>")]
