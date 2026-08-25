@@ -372,6 +372,19 @@ async fn late_discovered_preloads(vault_folder: &Path) -> String {
         }
     }
 
+    // The text font, discovered only after the main stylesheet downloads and parses
+    if let Ok(mut dir) = tokio::fs::read_dir(vault_folder.join("fonts")).await {
+        while let Ok(Some(entry)) = dir.next_entry().await {
+            let name = entry.file_name();
+            let name = name.to_string_lossy().into_owned();
+            if name.starts_with("inter.") && name.ends_with(".woff2") {
+                tags.push_str(&format!(
+                    "<link rel=\"preload\" href=\"fonts/{name}\" as=\"font\" type=\"font/woff2\" crossorigin=\"anonymous\"/>"
+                ));
+            }
+        }
+    }
+
     // The locale bundle, fetched with a cache-busting tag embedded in the main bundle
     if let Ok(mut dir) = tokio::fs::read_dir(vault_folder.join("app")).await {
         while let Ok(Some(entry)) = dir.next_entry().await {
