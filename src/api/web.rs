@@ -254,6 +254,7 @@ fn compress_bytes(contents: &[u8], encoding: Encoding) -> std::io::Result<Vec<u8
 /// format benefits from compression, and as a plain file otherwise.
 enum WebFile {
     Plain(NamedFile),
+    Bytes(ContentType, Arc<Vec<u8>>),
     Compressed(Option<ContentType>, Encoding, Arc<Vec<u8>>),
 }
 
@@ -261,6 +262,10 @@ impl<'r> Responder<'r, 'static> for WebFile {
     fn respond_to(self, request: &'r Request<'_>) -> response::Result<'static> {
         let mut res = match self {
             WebFile::Plain(file) => file.respond_to(request)?,
+            WebFile::Bytes(content_type, data) => Response::build()
+                .header(content_type)
+                .sized_body(data.len(), std::io::Cursor::new(data.to_vec()))
+                .finalize(),
             WebFile::Compressed(content_type, encoding, data) => {
                 let mut builder = Response::build();
                 if let Some(ct) = content_type {
@@ -275,6 +280,35 @@ impl<'r> Responder<'r, 'static> for WebFile {
         res.set_raw_header("Vary", "Accept-Encoding");
         Ok(res)
     }
+}
+
+/// Serve an in-memory body, compressed for clients that accept it, caching the
+/// compressed variant under the given cache key + mtime.
+async fn serve_bytes_compressed(
+    cache_key: PathBuf,
+    content_type: ContentType,
+    data: Arc<Vec<u8>>,
+    mtime: SystemTime,
+    accept: &AcceptEncoding,
+) -> Option<WebFile> {
+    let encoding = match (accept.brotli, accept.gzip) {
+        (true, _) => Some(Encoding::Brotli),
+        (false, true) => Some(Encoding::Gzip),
+        _ => None,
+    };
+    if let Some(encoding) = encoding {
+        if let Some(compressed) = cached_compressed(&cache_key, encoding, mtime) {
+            return Some(WebFile::Compressed(Some(content_type), encoding, compressed));
+        }
+        let to_compress = Arc::clone(&data);
+        let compressed = tokio::task::spawn_blocking(move || compress_bytes(&to_compress, encoding)).await;
+        if let Ok(Ok(compressed)) = compressed {
+            let compressed = Arc::new(compressed);
+            store_compressed(cache_key, encoding, mtime, Arc::clone(&compressed));
+            return Some(WebFile::Compressed(Some(content_type), encoding, compressed));
+        }
+    }
+    Some(WebFile::Bytes(content_type, data))
 }
 
 async fn open_web_file(path: PathBuf, accept: &AcceptEncoding) -> Option<WebFile> {
@@ -310,9 +344,94 @@ async fn open_web_file(path: PathBuf, accept: &AcceptEncoding) -> Option<WebFile
     NamedFile::open(&path).await.ok().map(WebFile::Plain)
 }
 
+struct IndexCache {
+    mtime: SystemTime,
+    html: Arc<Vec<u8>>,
+}
+
+static INDEX_CACHE: RwLock<Option<Arc<IndexCache>>> = RwLock::new(None);
+
+/// Resources the web-vault only discovers after the main bundle has downloaded and
+/// executed: the lazy entry-route chunk, the SDK wasm module it pulls in, and the
+/// locale bundle. Preloading them lets the browser fetch them in parallel with the
+/// app bundles instead of sequentially afterwards.
+async fn late_discovered_preloads(vault_folder: &Path) -> String {
+    let mut tags = String::new();
+
+    // The wasm binary module(s) at the top level of the web-vault
+    if let Ok(mut dir) = tokio::fs::read_dir(vault_folder).await {
+        while let Ok(Some(entry)) = dir.next_entry().await {
+            let name = entry.file_name();
+            let name = name.to_string_lossy().into_owned();
+            if name.ends_with(".module.wasm") {
+                tags.push_str(&format!("<link rel=\"preload\" href=\"{name}\" as=\"fetch\" crossorigin=\"anonymous\"/>"));
+            } else if name.starts_with("368.") && name.ends_with(".js") && !name.ends_with(".js.map") {
+                // The lazily-loaded entry-route chunk that wraps the wasm module
+                tags.push_str(&format!("<link rel=\"preload\" href=\"{name}\" as=\"script\"/>"));
+            }
+        }
+    }
+
+    // The locale bundle, fetched with a cache-busting tag embedded in the main bundle
+    if let Ok(mut dir) = tokio::fs::read_dir(vault_folder.join("app")).await {
+        while let Ok(Some(entry)) = dir.next_entry().await {
+            let name = entry.file_name();
+            let name = name.to_string_lossy().into_owned();
+            if name.starts_with("main.") && name.ends_with(".js") && !name.ends_with(".js.map") {
+                if let Ok(main_js) = tokio::fs::read_to_string(entry.path()).await
+                    && let Some(idx) = main_js.find("messages.json?cache=")
+                {
+                    let tag: String = main_js[idx + "messages.json?cache=".len()..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric())
+                        .collect();
+                    tags.push_str(&format!(
+                        "<link rel=\"preload\" href=\"locales/en/messages.json?cache={tag}\" as=\"fetch\" crossorigin=\"anonymous\"/>"
+                    ));
+                }
+                break;
+            }
+        }
+    }
+
+    tags
+}
+
 #[get("/")]
 async fn web_index(encoding: AcceptEncoding) -> Cached<Option<WebFile>> {
-    Cached::short(open_web_file(Path::new(&CONFIG.web_vault_folder()).join("index.html"), &encoding).await, false)
+    let vault_folder = PathBuf::from(CONFIG.web_vault_folder());
+    let index_path = vault_folder.join("index.html");
+
+    let Ok(meta) = tokio::fs::metadata(&index_path).await else {
+        return Cached::short(None, false);
+    };
+    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+
+    let cached = { INDEX_CACHE.read().unwrap().as_ref().filter(|c| c.mtime == mtime).map(|c| Arc::clone(&c.html)) };
+    let html = match cached {
+        Some(html) => html,
+        None => {
+            let Ok(raw) = tokio::fs::read_to_string(&index_path).await else {
+                return Cached::short(None, false);
+            };
+            let rewritten = match raw.find("</head>") {
+                Some(idx) => {
+                    let mut html = raw.clone();
+                    html.insert_str(idx, &late_discovered_preloads(&vault_folder).await);
+                    html
+                }
+                None => raw,
+            };
+            let html = Arc::new(rewritten.into_bytes());
+            *INDEX_CACHE.write().unwrap() = Some(Arc::new(IndexCache {
+                mtime,
+                html: Arc::clone(&html),
+            }));
+            html
+        }
+    };
+
+    Cached::short(serve_bytes_compressed(index_path, ContentType::HTML, html, mtime, &encoding).await, false)
 }
 
 // Make sure that `/index.html` redirect to actual domain path.
